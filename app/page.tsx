@@ -267,22 +267,86 @@ function formatInline(text: string) {
   )
 }
 
-function parseAgentResponse(result: Record<string, unknown>): AgentResponseData | null {
+function parseAgentResponse(apiResult: Record<string, unknown>): AgentResponseData | null {
   try {
-    const agentData = (result as Record<string, unknown>)?.result as Record<string, unknown> | string | undefined
-    if (!agentData) return null
+    console.log('[ProductAdvisor] Raw API result:', JSON.stringify(apiResult, null, 2))
 
-    if (typeof agentData === 'string') {
+    // Helper: check if an object looks like our schema response
+    const looksLikeSchema = (obj: any): obj is AgentResponseData => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+      return (
+        typeof obj.response === 'string' ||
+        Array.isArray(obj.products) ||
+        typeof obj.has_comparison === 'boolean' ||
+        Array.isArray(obj.follow_up_suggestions)
+      )
+    }
+
+    // Helper: try to parse a string as JSON
+    const tryParse = (str: string): any => {
       try {
-        const parsed = JSON.parse(agentData)
-        return parsed as AgentResponseData
+        return JSON.parse(str)
       } catch {
-        return { response: agentData }
+        return null
       }
     }
 
-    return agentData as AgentResponseData
-  } catch {
+    // Helper: recursively search for schema data in nested objects
+    const extractSchemaData = (data: any, depth: number): AgentResponseData | null => {
+      if (depth > 6) return null
+      if (!data) return null
+
+      // If it's a string, try to parse it
+      if (typeof data === 'string') {
+        const trimmed = data.trim()
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          const parsed = tryParse(trimmed)
+          if (parsed) return extractSchemaData(parsed, depth + 1)
+        }
+        // Plain text response
+        if (trimmed.length > 0) return { response: trimmed }
+        return null
+      }
+
+      if (typeof data !== 'object' || Array.isArray(data)) return null
+
+      // Direct match: object has our schema fields
+      if (looksLikeSchema(data)) {
+        return {
+          response: typeof data.response === 'string' ? data.response : '',
+          products: Array.isArray(data.products) ? data.products : [],
+          has_comparison: data.has_comparison === true,
+          follow_up_suggestions: Array.isArray(data.follow_up_suggestions) ? data.follow_up_suggestions : [],
+        }
+      }
+
+      // Check common wrapper keys in priority order
+      const keysToCheck = ['result', 'data', 'response', 'output', 'message', 'text', 'content']
+      for (const key of keysToCheck) {
+        if (key in data && data[key] != null) {
+          const nested = extractSchemaData(data[key], depth + 1)
+          if (nested && (nested.response || (nested.products && nested.products.length > 0))) {
+            return nested
+          }
+        }
+      }
+
+      // If the object has a 'text' or 'message' string field, treat as plain text
+      if (typeof data.text === 'string' && data.text.trim()) {
+        return { response: data.text }
+      }
+      if (typeof data.message === 'string' && data.message.trim()) {
+        return { response: data.message }
+      }
+
+      return null
+    }
+
+    const result = extractSchemaData(apiResult, 0)
+    console.log('[ProductAdvisor] Parsed response data:', JSON.stringify(result, null, 2))
+    return result
+  } catch (err) {
+    console.error('[ProductAdvisor] Parse error:', err)
     return null
   }
 }
@@ -417,10 +481,14 @@ function FollowUpChips({ suggestions, onSelect }: { suggestions: string[]; onSel
 
 function AssistantMessage({ msg, onFollowUp }: { msg: ChatMessage; onFollowUp: (s: string) => void }) {
   const data = msg.data
-  const responseText = data?.response ?? msg.content ?? ''
-  const products = Array.isArray(data?.products) ? data.products : []
+  const responseText = data?.response || msg.content || ''
+  const products = Array.isArray(data?.products) ? data.products.filter((p): p is ProductItem => !!p) : []
   const hasComparison = data?.has_comparison === true
-  const followUps = Array.isArray(data?.follow_up_suggestions) ? data.follow_up_suggestions : []
+  const followUps = Array.isArray(data?.follow_up_suggestions) ? data.follow_up_suggestions.filter((s): s is string => typeof s === 'string' && s.length > 0) : []
+
+  // Always show something - if no text and no products, show content
+  const showText = responseText.trim().length > 0
+  const hasAnyContent = showText || products.length > 0
 
   return (
     <div className="flex gap-3 max-w-[90%]">
@@ -428,9 +496,14 @@ function AssistantMessage({ msg, onFollowUp }: { msg: ChatMessage; onFollowUp: (
         <Sparkles className="w-4 h-4 text-primary" />
       </div>
       <div className="space-y-3 flex-1 min-w-0">
-        {responseText && (
+        {showText && (
           <div className="bg-white/70 backdrop-blur-md border border-border/50 rounded-2xl rounded-tl-md px-4 py-3 shadow-sm">
             {renderMarkdown(responseText)}
+          </div>
+        )}
+        {!hasAnyContent && (
+          <div className="bg-white/70 backdrop-blur-md border border-border/50 rounded-2xl rounded-tl-md px-4 py-3 shadow-sm">
+            <p className="text-sm text-muted-foreground">Response received but could not be displayed. Check console for details.</p>
           </div>
         )}
         {products.length > 0 && (
@@ -635,19 +708,82 @@ export default function Page() {
         let data: AgentResponseData | null = null
         let fallbackText = ''
 
+        console.log('[ProductAdvisor] Full callAIAgent result:', JSON.stringify(result, null, 2))
+
         if (result?.success && result?.response) {
+          // Also try parsing raw_response directly as it may have the cleanest data
+          let rawParsed: AgentResponseData | null = null
+          if (result.raw_response && typeof result.raw_response === 'string') {
+            try {
+              const rawJson = JSON.parse(result.raw_response)
+              console.log('[ProductAdvisor] Parsed raw_response:', JSON.stringify(rawJson, null, 2))
+              // The raw response from Lyzr is typically { response: "json string" }
+              if (rawJson?.response && typeof rawJson.response === 'string') {
+                try {
+                  const innerParsed = JSON.parse(rawJson.response)
+                  if (innerParsed && typeof innerParsed === 'object') {
+                    rawParsed = {
+                      response: innerParsed.response || '',
+                      products: Array.isArray(innerParsed.products) ? innerParsed.products : [],
+                      has_comparison: innerParsed.has_comparison === true,
+                      follow_up_suggestions: Array.isArray(innerParsed.follow_up_suggestions) ? innerParsed.follow_up_suggestions : [],
+                    }
+                  }
+                } catch {
+                  // inner response is not JSON, it's plain text
+                  rawParsed = { response: rawJson.response, products: [], has_comparison: false, follow_up_suggestions: [] }
+                }
+              } else if (rawJson?.response && typeof rawJson.response === 'object') {
+                const r = rawJson.response
+                rawParsed = {
+                  response: r.response || '',
+                  products: Array.isArray(r.products) ? r.products : [],
+                  has_comparison: r.has_comparison === true,
+                  follow_up_suggestions: Array.isArray(r.follow_up_suggestions) ? r.follow_up_suggestions : [],
+                }
+              }
+            } catch {
+              console.log('[ProductAdvisor] raw_response is not valid JSON')
+            }
+          }
+
+          // Try normalized response parsing first
           data = parseAgentResponse(result.response as unknown as Record<string, unknown>)
-          if (!data) {
-            fallbackText = result?.response?.message ?? result?.response?.result?.toString() ?? 'I received your message but could not parse the response.'
+
+          // If normalized parsing failed or returned empty, use raw_response parsing
+          if ((!data || (!data.response && (!data.products || data.products.length === 0))) && rawParsed) {
+            console.log('[ProductAdvisor] Using raw_response parsed data instead')
+            data = rawParsed
+          }
+
+          if (!data || (!data.response && (!data.products || data.products.length === 0))) {
+            // Try multiple fallback paths for text extraction
+            const resp = result.response as any
+            fallbackText =
+              resp?.message ||
+              resp?.result?.response ||
+              resp?.result?.text ||
+              resp?.result?.message ||
+              resp?.result?.answer ||
+              resp?.result?.content ||
+              (typeof resp?.result === 'string' ? resp.result : '') ||
+              'I received your message but could not parse the response.'
+
+            // If we got fallback text but data was empty, create data with the text
+            if (fallbackText && (!data || !data.response)) {
+              data = { response: fallbackText, products: [], has_comparison: false, follow_up_suggestions: [] }
+            }
           }
         } else {
-          fallbackText = result?.error ?? 'Something went wrong. Please try again.'
+          fallbackText = result?.error || result?.response?.message || 'Something went wrong. Please try again.'
         }
+
+        const finalContent = data?.response || fallbackText || 'No response received.'
 
         const assistantMsg: ChatMessage = {
           id: generateId(),
           role: 'assistant',
-          content: data?.response ?? fallbackText,
+          content: finalContent,
           data: data ?? undefined,
           timestamp: Date.now(),
         }

@@ -103,6 +103,20 @@ function normalizeResponse(parsed: any): NormalizedAgentResponse {
   }
 
   if ('response' in parsed) {
+    // Don't recurse if the object has other meaningful keys besides 'response'
+    // (e.g., the agent schema has { response, products, has_comparison, follow_up_suggestions })
+    const otherKeys = Object.keys(parsed).filter(
+      (k) => k !== 'response' && k !== 'metadata' && parsed[k] != null
+    )
+    if (otherKeys.length > 0) {
+      // This is a final agent response with 'response' as a data field, not a wrapper
+      return {
+        status: 'success',
+        result: parsed,
+        message: typeof parsed.response === 'string' ? parsed.response : undefined,
+        metadata: parsed.metadata,
+      }
+    }
     return normalizeResponse(parsed.response)
   }
 
